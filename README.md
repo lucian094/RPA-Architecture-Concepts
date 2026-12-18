@@ -1,8 +1,8 @@
 # ⚙️ RPA & Automation Architecture Concepts
 
-Este repositorio es una **demostración conceptual** de los patrones de arquitectura, estructuras de datos y metodologías de integración que he utilizado para diseñar motores de automatización (RPA) escalables y resilientes.
+Este repositorio documenta, de forma conceptual, los patrones de arquitectura e integración de una plataforma de automatización (RPA) en la que trabajé durante mi práctica profesional en 2026.
 
-> **Nota de confidencialidad:** El código fuente del motor en producción se mantiene en un repositorio privado sujeto a acuerdos de no divulgación (NDA). Este repositorio expone la teoría, los patrones arquitectónicos y fragmentos genéricos que ilustran mi enfoque técnico.
+> **Nota de confidencialidad:** El código de la plataforma es privado y está sujeto a un acuerdo de confidencialidad (NDA). Acá solo hay teoría, patrones y fragmentos genéricos escritos para ilustrarlos; no son código de producción.
 
 ---
 
@@ -47,7 +47,7 @@ ORQ -->|WebSocket| EJE
 
 ## 1. Orquestación mediante Grafos Acíclicos Dirigidos (DAGs)
 
-Para evitar la fragilidad de los scripts de automatización lineales, estructuro la ejecución en nodos de decisión. Esto permite tolerancia a fallos, reintentos automáticos y ramificaciones lógicas complejas.
+Para evitar la fragilidad de los scripts de automatización lineales, la ejecución se estructura en nodos de decisión. Esto permite tolerancia a fallos, reintentos automáticos y ramificaciones lógicas complejas.
 
 Esquema simplificado de cómo el orquestador procesa una tarea:
 
@@ -67,38 +67,45 @@ graph TD
 
 ## 2. Ejecución local (el agente en C#)
 
-Para interactuar con software legacy que carece de APIs modernas, el agente utiliza `.NET / C#` para comunicarse directamente con el sistema operativo. En lugar de depender de librerías de alto nivel propensas a romperse por cambios en la UI, interactúa con la **API nativa de Windows** (`user32.dll`) o **UI Automation**.
+Para interactuar con software legacy que no tiene APIs modernas, el agente usa `.NET / C#` y **UI Automation**: ubica cada control por su identificador (`AutomationId`) o su nombre, no por coordenadas de pantalla, así un cambio de resolución o de posición de ventana no rompe el flujo. La **API nativa de Windows** (`user32.dll`) queda como último recurso, para aplicaciones que no exponen su interfaz a UI Automation.
 
-La conexión con el backend se mantiene a través de un **WebSocket persistente**, lo que permite recibir instrucciones en tiempo real y reportar el estado de cada nodo ejecutado.
+La conexión con el backend se mantiene a través de un **WebSocket persistente**, por el que el agente recibe instrucciones en tiempo real y reporta el estado de cada nodo ejecutado.
 
-**Snippet conceptual:** Inyección de eventos a nivel SO.
+**Snippet conceptual:** buscar un control por identificador e invocarlo, con reintentos.
 
 ```csharp
-using System;
-using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Automation;
 
 namespace RPA.Core.Native
 {
-    public class Win32Agent
+    public static class UiaExecutor
     {
-        // Importación de librerías nativas de Windows para control absoluto
-        [DllImport("user32.dll")]
-        static extern bool SetCursorPos(int X, int Y);
-
-        [DllImport("user32.dll")]
-        public static extern void mouse_event(int dwFlags, int dx, int dy, int cButtons, int dwExtraInfo);
-
-        private const int MOUSEEVENTF_LEFTDOWN = 0x02;
-        private const int MOUSEEVENTF_LEFTUP   = 0x04;
-
         /// <summary>
-        /// Ejecuta un clic en coordenadas específicas de la pantalla
-        /// saltando las capas de UI de alto nivel.
+        /// Busca un control por AutomationId dentro de una ventana y lo invoca.
+        /// Reintenta mientras la UI legacy termina de cargar; si no lo encuentra,
+        /// lanza una excepción que el orquestador convierte en la rama de fallback del DAG.
         /// </summary>
-        public void ExecuteNativeClick(int x, int y)
+        public static void InvokeById(AutomationElement window, string automationId,
+                                      int retries = 3, int delayMs = 500)
         {
-            SetCursorPos(x, y);
-            mouse_event(MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP, x, y, 0, 0);
+            var condition = new PropertyCondition(
+                AutomationElement.AutomationIdProperty, automationId);
+
+            for (int attempt = 1; attempt <= retries; attempt++)
+            {
+                var element = window.FindFirst(TreeScope.Descendants, condition);
+                if (element != null &&
+                    element.TryGetCurrentPattern(InvokePattern.Pattern, out object pattern))
+                {
+                    ((InvokePattern)pattern).Invoke();
+                    return;
+                }
+                Thread.Sleep(delayMs);
+            }
+
+            throw new ElementNotAvailableException(
+                $"No se encontró el control '{automationId}' tras {retries} intentos.");
         }
     }
 }
@@ -110,37 +117,55 @@ namespace RPA.Core.Native
 
 El agente local es "ciego" a la estrategia del negocio; simplemente ejecuta nodos. El verdadero orquestador es el backend en Python, que gestiona la cola de trabajo, define qué camino del DAG se debe tomar y expone los resultados al dashboard en tiempo real.
 
-**Snippet conceptual:** Endpoint de orquestación asíncrona.
+**Snippet conceptual:** endpoint que recibe la orden de ejecutar un nodo y la encola para el agente. En el sistema real la cola es un broker de mensajes; acá se usa una cola en memoria para que el ejemplo corra solo.
 
 ```python
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-from typing import Dict, Any
+import asyncio
+import logging
+from typing import Any, Dict
 
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger("orchestrator")
 app = FastAPI(title="RPA Orchestrator Core")
+
 
 class NodePayload(BaseModel):
     workflow_id: str
     node_action: str
-    parameters: Dict[str, Any]
+    parameters: Dict[str, Any] = Field(default_factory=dict)
 
-@app.post("/api/v1/agent/trigger")
+
+# Cola en memoria: en producción, un broker que consume el agente en C#.
+task_queue: "asyncio.Queue[NodePayload]" = asyncio.Queue()
+
+
+async def enqueue_to_agent(payload: NodePayload) -> int:
+    await task_queue.put(payload)
+    return task_queue.qsize()
+
+
+@app.post("/api/v1/agent/trigger", status_code=202)
 async def trigger_dag_node(payload: NodePayload):
     """
-    Recibe la orden de ejecución desde el Dashboard o un evento programado,
-    evalúa la regla de negocio y despacha la tarea al agente remoto en C#.
+    Recibe la orden de ejecución desde el dashboard o un evento programado
+    y la despacha al agente remoto. Responde 202: la tarea queda encolada,
+    su resultado llega después por WebSocket.
     """
     try:
-        # Lógica conceptual: Encolar tarea en Redis/RabbitMQ para el agente C#
-        queue_status = await enqueue_to_agent(payload.workflow_id, payload.node_action)
+        position = await enqueue_to_agent(payload)
+    except Exception:
+        logger.exception("No se pudo encolar %s (flujo %s)",
+                         payload.node_action, payload.workflow_id)
+        raise HTTPException(status_code=503, detail="No se pudo encolar el nodo.")
 
-        return {
-            "status": "queued",
-            "message": f"Acción '{payload.node_action}' encolada para ejecución.",
-            "workflow": payload.workflow_id
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail="Error orquestando el nodo.")
+    return {
+        "status": "queued",
+        "workflow": payload.workflow_id,
+        "action": payload.node_action,
+        "queue_position": position,
+    }
 ```
 
 ---
@@ -149,5 +174,5 @@ async def trigger_dag_node(payload: NodePayload):
 
 - **Desacoplamiento total** — cada capa ignora los detalles de implementación de las demás.
 - **Resiliencia por diseño** — los DAGs incluyen nodos de fallback y reintentos explícitos.
-- **Bajo nivel cuando es necesario** — se evita depender de la UI cuando el SO ofrece una API más estable.
+- **Selectores antes que coordenadas** — los controles se ubican por identificador con UI Automation; la API nativa de Windows queda como último recurso.
 - **Observabilidad** — cada nodo reporta su estado al orquestador, que lo refleja en el dashboard en tiempo real.
