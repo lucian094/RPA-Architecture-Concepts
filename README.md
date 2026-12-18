@@ -27,7 +27,7 @@ El sistema permite la creación visual de flujos lógicos complejos mediante **G
 ## Arquitectura general
 
 <p align="center">
-  <img src="image_d22d43.png" alt="Arquitectura de Ignis RPA" width="800">
+  <img src="image_d22d43.png" alt="Arquitectura del motor RPA" width="800">
 </p>
 
 
