@@ -26,9 +26,23 @@ El sistema permite la creación visual de flujos lógicos complejos mediante **G
 
 ## Arquitectura general
 
-<p align="center">
-  <img src="image_d22d43.png" alt="Arquitectura del motor RPA" width="800">
-</p>
+```mermaid
+flowchart TB
+subgraph CTRL["Capa de control y visualización · Angular (Nx)"]
+direction LR
+C1["Editor visual de DAGs"] ~~~ C2["Dashboard y monitor de estado"]
+end
+subgraph ORQ["Capa de orquestación · Python / FastAPI"]
+direction LR
+O1["API REST"] --> O2["Motor de DAGs"] --> O3["Cola de tareas"]
+end
+subgraph EJE["Capa de ejecución · Agente .NET / C#"]
+direction LR
+E2["UI Automation"] ~~~ E1["Node Runner"] ~~~ E3["API nativa de Windows (user32.dll)"]
+end
+CTRL -->|"HTTP / REST · WebSocket"| ORQ
+ORQ -->|WebSocket| EJE
+```
 
 
 ## 1. Orquestación mediante Grafos Acíclicos Dirigidos (DAGs)
